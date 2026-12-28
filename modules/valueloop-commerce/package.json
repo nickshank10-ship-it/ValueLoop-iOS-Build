@@ -1,0 +1,6 @@
+{
+  "name": "valueloop-commerce",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ValueLoop's narrow local StoreKit bridge"
+}
