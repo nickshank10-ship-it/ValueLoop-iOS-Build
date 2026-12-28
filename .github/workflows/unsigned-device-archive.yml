@@ -1,0 +1,99 @@
+name: ValueLoop unsigned iPhone archive check
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+    paths: ['.github/workflows/unsigned-device-archive.yml']
+permissions:
+  contents: read
+concurrency:
+  group: valueloop-unsigned-device-archive
+  cancel-in-progress: false
+jobs:
+  device-archive:
+    if: ${{ github.run_attempt == 1 && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[valueloop-device-archive]')) }}
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Select Xcode 26.4.1 (Expo SDK 58 requires Xcode 26.4 or newer)
+        run: |
+          set -euo pipefail
+          dev=/Applications/Xcode_26.4.1.app/Contents/Developer
+          if [[ ! -d "$dev" ]]; then
+            echo 'Xcode 26.4.1 is not installed; fail before dependency setup.'
+            exit 1
+          fi
+          export DEVELOPER_DIR="$dev"
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun swift --version | tee "$RUNNER_TEMP/valueloop-swift-version.txt"
+          grep -E 'Swift version (6\.[3-9]|[7-9]\.)' "$RUNNER_TEMP/valueloop-swift-version.txt"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS device SDK: $sdk"
+          [[ "$sdk" == 26.4 || "$sdk" == 26.4.* ]]
+      - name: Inspect compiler and construct native project
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          pod --version
+          npm ci
+          npm run check
+          npx expo prebuild --platform ios --no-install
+          python3 release/verify-native-config.py
+      - name: Install pinned app-specific native dependencies
+        run: |
+          set -euo pipefail
+          cd ios
+          pod install
+          grep -E 'Google-Mobile-Ads-SDK \(|GoogleUserMessagingPlatform \(|RNGoogleMobileAds \(|ValueLoopCommerce \(' Podfile.lock | head -30
+      - name: Archive unsigned iPhone Release configuration
+        run: |
+          set -euo pipefail
+          if ! xcodebuild -workspace ios/ValueLoop.xcworkspace -scheme ValueLoop -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/ValueLoop.xcarchive" -derivedDataPath "$RUNNER_TEMP/valueloop-native-smoke" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO -resultBundlePath "$RUNNER_TEMP/valueloop-smoke.xcresult" archive > "$RUNNER_TEMP/valueloop-build.log" 2>&1; then
+            echo 'Compiler and linker errors from the complete log (bounded):'
+            grep -Ein -m 60 '(^|[[:space:]])(fatal )?error:|undefined symbols|ld: |failed with (a nonzero|exit)|BUILD FAILED|following build commands failed' "$RUNNER_TEMP/valueloop-build.log" | cut -c1-900 || true
+            echo 'Structured Xcode error summaries (if result bundle exists):'
+            if xcrun xcresulttool get build-results --path "$RUNNER_TEMP/valueloop-smoke.xcresult" > "$RUNNER_TEMP/valueloop-issues.json" 2>/dev/null; then
+              python3 - <<'PY'
+          import json, os
+          d=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'valueloop-issues.json')))
+          def errors(value):
+              if isinstance(value,dict):
+                  for k,v in value.items():
+                      if k.lower() in ('errors','errorsummaries','error'):
+                          print(str(v)[:12000])
+                      else:
+                          errors(v)
+              elif isinstance(value,list):
+                  for item in value: errors(item)
+          errors(d)
+          PY
+            fi
+            echo 'Final build output (excluding umbrella warnings):'
+            grep -v 'warning: umbrella header' "$RUNNER_TEMP/valueloop-build.log" | tail -n 45 | cut -c1-900 || true
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          app=pathlib.Path(os.environ['RUNNER_TEMP'])/'ValueLoop.xcarchive/Products/Applications/ValueLoop.app'
+          assert app.is_dir(), 'Expected archived iPhone app missing'
+          info=plistlib.loads((app/'Info.plist').read_bytes())
+          assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS']
+          assert (app/'main.jsbundle').is_file(), 'Release JS bundle is missing'
+          assert info['CFBundleIdentifier']=='app.p5ea32911fa4e49ae9f5330c282e5943e'
+          assert info['GADApplicationIdentifier']=='ca-app-pub-7220604926474072~6107871946'
+          assert info['GADDelayAppMeasurementInit'] is True
+          assert 'NSUserTrackingUsageDescription' not in info
+          print('VALUELOOP_UNSIGNED_DEVICE_ARCHIVE_OK')
+          PY
+          python3 release/inspect-privacy-manifests.py "$RUNNER_TEMP/valueloop-native-smoke/Build/Products/Debug-iphoneos/ValueLoop.app"
+          mkdir -p "$RUNNER_TEMP/valueloop-archive-bundle"
+          cp "$RUNNER_TEMP/ValueLoop.xcarchive/Products/Applications/ValueLoop.app/main.jsbundle" "$RUNNER_TEMP/valueloop-archive-bundle/main.hbc"
+          python3 release/verify-demo-ad-bundle.py "$RUNNER_TEMP/valueloop-archive-bundle"
+          echo 'Unsigned archive validated locally on the runner. No artifact export or distribution.'
