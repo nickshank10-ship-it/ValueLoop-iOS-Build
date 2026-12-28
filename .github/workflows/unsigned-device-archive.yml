@@ -79,9 +79,10 @@ jobs:
             grep -v 'warning: umbrella header' "$RUNNER_TEMP/valueloop-build.log" | tail -n 45 | cut -c1-900 || true
             exit 1
           fi
+          export VALUELOOP_ARCHIVE_APP="$RUNNER_TEMP/ValueLoop.xcarchive/Products/Applications/ValueLoop.app"
           python3 - <<'PY'
           import os, pathlib, plistlib
-          app=pathlib.Path(os.environ['RUNNER_TEMP'])/'ValueLoop.xcarchive/Products/Applications/ValueLoop.app'
+          app=pathlib.Path(os.environ['VALUELOOP_ARCHIVE_APP'])
           assert app.is_dir(), 'Expected archived iPhone app missing'
           info=plistlib.loads((app/'Info.plist').read_bytes())
           assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS']
@@ -92,8 +93,8 @@ jobs:
           assert 'NSUserTrackingUsageDescription' not in info
           print('VALUELOOP_UNSIGNED_DEVICE_ARCHIVE_OK')
           PY
-          python3 release/inspect-privacy-manifests.py "$RUNNER_TEMP/valueloop-native-smoke/Build/Products/Debug-iphoneos/ValueLoop.app"
+          python3 release/inspect-privacy-manifests.py "$VALUELOOP_ARCHIVE_APP"
           mkdir -p "$RUNNER_TEMP/valueloop-archive-bundle"
-          cp "$RUNNER_TEMP/ValueLoop.xcarchive/Products/Applications/ValueLoop.app/main.jsbundle" "$RUNNER_TEMP/valueloop-archive-bundle/main.hbc"
+          cp "$VALUELOOP_ARCHIVE_APP/main.jsbundle" "$RUNNER_TEMP/valueloop-archive-bundle/main.hbc"
           python3 release/verify-demo-ad-bundle.py "$RUNNER_TEMP/valueloop-archive-bundle"
           echo 'Unsigned archive validated locally on the runner. No artifact export or distribution.'
